@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache: true
       - name: gofmt
         run: |
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache: true
       - name: go build
         run: go build -o /dev/null ./...
@@ -39,10 +39,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache: true
       - name: go test
-        run: go test ./...
+        run: go test -race -cover ./...
+      - name: Test real browser isolation
+        run: TEST_CHROME=1 go test -race -run '^TestIsolatedRendering$' ./src
+      - name: Check reachable Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   integration-test:
     name: Container end-to-end test
@@ -58,6 +62,14 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build and test the complete application
         run: bash scripts/integration_test.sh
+      - name: Scan tested image for fixable high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: pdfrest:integration-test
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
 
   container:
     name: Build and push container
@@ -138,7 +150,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache: true
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4

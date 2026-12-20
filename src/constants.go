@@ -37,6 +37,14 @@ const (
 )
 
 type config struct {
+	MaxPDFBytes           int
+	MaxConcurrent         int
+	MaxQueue              int
+	Metrics               bool
+	QueueTimeout          time.Duration
+	NoSandbox             bool
+	AllowNetwork          bool
+	AllowScripts          bool
 	Addr                  string
 	ChromeEndpoint        string
 	ChromeWS              string

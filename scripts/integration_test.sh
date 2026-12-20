@@ -1,33 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+RUNTIME="${RUNTIME:-docker}"
 IMAGE="${IMAGE:-pdfrest:integration-test}"
 PORT="${PORT:-18080}"
 CONTAINER_NAME="${CONTAINER_NAME:-pdfrest-integration-test-$$}"
 BASE_URL="http://127.0.0.1:${PORT}"
 TMP_DIR="$(mktemp -d)"
 
+started=false
 cleanup() {
   status=$?
   trap - EXIT
 
-  if [ "$status" -ne 0 ]; then
-    docker logs "$CONTAINER_NAME" 2>/dev/null || true
+  if [ "$started" = true ] && [ "$status" -ne 0 ]; then
+    "$RUNTIME" logs "$CONTAINER_NAME" 2>/dev/null || true
   fi
 
-  docker rm --force "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  if [ "$started" = true ]; then
+    "$RUNTIME" rm --force "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  fi
   rm -rf "$TMP_DIR"
   exit "$status"
 }
 trap cleanup EXIT
 
-docker build --file Containerfile --tag "$IMAGE" .
-docker run \
+"$RUNTIME" build --file Containerfile --tag "$IMAGE" .
+"$RUNTIME" run \
   --detach \
   --name "$CONTAINER_NAME" \
+  --env ENABLE_METRICS=true \
   --publish "127.0.0.1:${PORT}:8080" \
   "$IMAGE" >/dev/null
 
+started=true
 healthy=false
 for _ in $(seq 1 60); do
   if curl --fail --silent "$BASE_URL/healthz" --output "$TMP_DIR/health.txt"; then
@@ -35,7 +41,7 @@ for _ in $(seq 1 60); do
     break
   fi
 
-  if [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != "true" ]; then
+  if [ "$RUNTIME" = docker ] && [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != "true" ]; then
     break
   fi
 
@@ -112,5 +118,9 @@ if ! LC_ALL=C grep -a -q '/Outlines' "$TMP_DIR/document.pdf"; then
   echo "Generated PDF is missing the document outline" >&2
   exit 1
 fi
+
+grep -Eiq '^x-request-id:[[:space:]]*[0-9a-f]{32}[[:space:]]*$' "$TMP_DIR/headers.txt"
+curl --fail --silent "$BASE_URL/metrics" --output "$TMP_DIR/metrics.txt"
+grep -Eq '^pdfrest_completed_total 1$' "$TMP_DIR/metrics.txt"
 
 echo "End-to-end test passed; generated PDF size: $pdf_size bytes"

@@ -1,54 +1,6 @@
 // Copyright 2026 - Giacomo Failla <failla.giacomo@gmail.com>
 // MIT License. See LICENSE file for details.
 
-// This code implements a lightweight session management layer on top of the
-// Chrome DevTools Protocol (CDP). The goal of this code is to abstract the
-// lifecycle of CDP connections and targets, while providing an optional pooling
-// mechanism to reduce connection overhead and improve performance in concurrent
-// or repetitive workloads.
-//
-// The design is based on two core concepts:
-//
-//  1. cdpSession
-//     A cdpSession represents a usable CDP interaction context. Internally it
-//     wraps a CDP client connection and, when required, an attached target
-//     (for example a browser tab or page). The code distinguishes between
-//     “page-level” WebSocket endpoints and “browser-level” endpoints:
-//       - When the WebSocket already points to a page, no additional target
-//         is created and the session is considered directly usable.
-//       - When the WebSocket points to a browser endpoint, a new target is
-//         opened and attached, and its lifecycle is explicitly managed.
-//
-//     The Close method is responsible for deterministic cleanup: if a target
-//     was created, it is closed with a bounded timeout, and the underlying
-//     CDP client connection is always closed afterwards. Cleanup is designed
-//     to be tolerant to errors and safe to call multiple times.
-//
-//  2. sessionPool
-//     The sessionPool provides an optional reuse layer for cdpSession instances.
-//     When enabled (size > 0), it maintains a bounded pool of idle sessions
-//     associated with a single WebSocket endpoint. This avoids repeated target
-//     creation and connection handshakes, which can be expensive in high-
-//     throughput scenarios.
-//
-//     The pool is intentionally conservative:
-//       - Pooling is disabled for page-level WebSockets, since those sessions
-//         are already bound to a specific target and are not safely reusable.
-//       - The pool is tied to exactly one WebSocket URL; if the URL changes,
-//         all existing sessions are closed and the pool is reset.
-//       - Acquire and release operations are non-blocking: if no idle session
-//         is available, a new one is created; if the pool is full on release,
-//         the session is closed.
-//
-// Thread-safety is ensured through a combination of a mutex (to protect pool
-// state and WebSocket consistency) and a buffered channel (to store idle
-// sessions). Potentially slow operations such as network I/O and session
-// creation are performed outside critical sections to minimize lock contention.
-//
-// Overall, this design favors simplicity, safety, and predictable resource
-// usage over aggressive reuse, making it suitable as a building block for
-// higher-level automation or tooling built on top of CDP.
-
 package main
 
 import (
@@ -58,141 +10,107 @@ import (
 	"time"
 )
 
-type cdpSession struct {
-	client    *cdpClient
-	sessionID string
-	targetID  string
-	wsURL     string
-}
-
-func newCDPSession(ctx context.Context, wsURL string) (*cdpSession, error) {
-	client, err := newCDPClient(ctx, wsURL)
-	if err != nil {
-		return nil, err
-	}
-
-	if isPageWebSocket(wsURL) {
-		return &cdpSession{client: client, wsURL: wsURL}, nil
-	}
-
-	sessionID, targetID, err := openTargetSession(ctx, client)
-	if err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-
-	return &cdpSession{
-		client:    client,
-		sessionID: sessionID,
-		targetID:  targetID,
-		wsURL:     wsURL,
-	}, nil
-}
-
-func (s *cdpSession) Close() error {
-	if s == nil || s.client == nil {
-		return nil
-	}
-	if s.targetID != "" {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := closeTarget(cleanupCtx, s.client, s.targetID); err != nil {
-			Warnf("chrome close target error: %v", err)
-		}
-	}
-	return s.client.Close()
-}
-
+// Only idle browser connections are cached. Each document gets its own profile.
 type sessionPool struct {
-	size     int
-	wsURL    string
-	sessions chan *cdpSession
-	mu       sync.Mutex
+	mu         sync.Mutex
+	size       int
+	idle       []*cdpClient
+	endpoint   string
+	generation uint64
 }
 
-func newSessionPool(size int) *sessionPool {
-	if size < 0 {
-		size = 0
-	}
-	return &sessionPool{size: size}
+func newSessionPool(size int) *sessionPool { return &sessionPool{size: size} }
+
+type cdpSession struct {
+	client               *cdpClient
+	sessionID, contextID string
+	generation           uint64
 }
 
-func (p *sessionPool) acquire(ctx context.Context, wsURL string) (*cdpSession, error) {
-	if wsURL == "" {
-		return nil, errors.New("missing websocket url")
+func (p *sessionPool) acquire(ctx context.Context, endpoint string, cfg config) (*cdpSession, error) {
+	if !browserEndpoint(endpoint) {
+		return nil, errors.New("browser websocket required")
 	}
-	if p.size <= 0 || isPageWebSocket(wsURL) {
-		return newCDPSession(ctx, wsURL)
-	}
-
 	p.mu.Lock()
-	if p.wsURL == "" {
-		p.wsURL = wsURL
-		p.sessions = make(chan *cdpSession, p.size)
-	} else if p.wsURL != wsURL {
-		p.resetLocked()
-		p.wsURL = wsURL
-		p.sessions = make(chan *cdpSession, p.size)
+	var stale []*cdpClient
+	if p.endpoint != endpoint {
+		stale, p.idle = p.idle, nil
+		p.endpoint = endpoint
+		p.generation++
 	}
-
-	var session *cdpSession
-	select {
-	case session = <-p.sessions:
-	default:
+	s := &cdpSession{generation: p.generation}
+	if n := len(p.idle); n > 0 {
+		s.client = p.idle[n-1]
+		p.idle[n-1] = nil
+		p.idle = p.idle[:n-1]
 	}
 	p.mu.Unlock()
-
-	if session != nil {
-		return session, nil
+	closeClients(stale)
+	if s.client == nil {
+		client, err := newCDPClient(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		s.client = client
 	}
-	return newCDPSession(ctx, wsURL)
+	params := map[string]any{"disposeOnDetach": true}
+	if !cfg.AllowNetwork {
+		// Route even loopback through a non-resolving proxy, including child targets.
+		params["proxyServer"] = "http://offline.invalid:80"
+		params["proxyBypassList"] = "<-loopback>"
+	}
+	var result struct {
+		ID string `json:"browserContextId"`
+	}
+	if err := s.client.Call(ctx, "", "Target.createBrowserContext", params, &result); err != nil || result.ID == "" {
+		_ = s.client.Close()
+		if err == nil {
+			err = errors.New("missing browser context")
+		}
+		return nil, err
+	}
+	s.contextID = result.ID
+	id, err := openTargetSession(ctx, s.client, s.contextID)
+	if err != nil {
+		p.release(s, false)
+		return nil, err
+	}
+	s.sessionID = id
+	return s, nil
 }
 
-func (p *sessionPool) release(session *cdpSession) {
-	if session == nil {
-		return
+// Disposing the context also closes its targets, including partially attached ones.
+// A broken connection triggers Chrome's disposeOnDetach fallback.
+func (p *sessionPool) release(s *cdpSession, reuse bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.client.Call(ctx, "", "Target.disposeBrowserContext", map[string]any{"browserContextId": s.contextID}, nil); err != nil {
+		Warnf("could not dispose browser context, dropping connection")
+		reuse = false
 	}
-	if p.size <= 0 || isPageWebSocket(session.wsURL) {
-		_ = session.Close()
-		return
+	if reuse {
+		p.mu.Lock()
+		if s.generation == p.generation && len(p.idle) < p.size {
+			p.idle = append(p.idle, s.client)
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
 	}
+	_ = s.client.Close()
+}
 
-	p.mu.Lock()
-	if p.sessions == nil || p.wsURL != session.wsURL {
-		p.mu.Unlock()
-		_ = session.Close()
-		return
-	}
-	select {
-	case p.sessions <- session:
-		p.mu.Unlock()
-		return
-	default:
-		p.mu.Unlock()
-		_ = session.Close()
-		return
+func closeClients(clients []*cdpClient) {
+	for _, client := range clients {
+		_ = client.Close()
 	}
 }
 
-func (p *sessionPool) resetLocked() {
-	if p.sessions == nil {
-		return
-	}
-	close(p.sessions)
-	for session := range p.sessions {
-		_ = session.Close()
-	}
-	p.sessions = nil
-	p.wsURL = ""
-}
-
-// close releases every idle CDP session. Callers must ensure that no checked-out
-// session is still in use when this is part of a browser shutdown.
 func (p *sessionPool) close() {
-	if p == nil {
-		return
-	}
 	p.mu.Lock()
-	p.resetLocked()
+	stale := p.idle
+	p.idle = nil
+	p.generation++
 	p.mu.Unlock()
+	closeClients(stale)
 }

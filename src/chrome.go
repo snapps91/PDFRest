@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -33,7 +34,8 @@ func newChromeResolver(cfg config) *chromeResolver {
 		endpoint: cfg.ChromeEndpoint,
 		ws:       cfg.ChromeWS,
 		client: &http.Client{
-			Timeout: defaultChromeClientTimeout,
+			Timeout:       defaultChromeClientTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		cacheTTL: defaultWSTTL,
 	}
@@ -53,7 +55,10 @@ func (c *chromeResolver) wsURL(ctx context.Context) (string, error) {
 		return ws, nil
 	}
 
-	// Discover via /json/version.
+	return c.discover(ctx)
+}
+
+func (c *chromeResolver) discover(ctx context.Context) (string, error) {
 	endpoint := fmt.Sprintf("%s/json/version", c.endpoint)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -74,12 +79,20 @@ func (c *chromeResolver) wsURL(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unexpected chrome status: %s", resp.Status)
 	}
 
-	var payload versionResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	const limit = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
 		return "", err
 	}
-	if payload.WebSocketDebuggerURL == "" {
-		return "", errors.New("missing websocket debugger url")
+	if len(data) > limit {
+		return "", errors.New("browser discovery response too large")
+	}
+	var payload versionResponse
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return "", err
+	}
+	if !browserEndpoint(payload.WebSocketDebuggerURL) {
+		return "", errors.New("invalid browser websocket")
 	}
 
 	// Store in cache.
@@ -107,36 +120,8 @@ func (c *chromeResolver) checkChrome(ctx context.Context) error {
 		return client.Call(ctx, "", "Browser.getVersion", nil, &version)
 	}
 
-	endpoint := fmt.Sprintf("%s/json/version", c.endpoint)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return err
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			Warnf("chrome health body close error: %v", err)
-		}
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected chrome status: %s", resp.Status)
-	}
-
-	var payload versionResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return err
-	}
-	if payload.WebSocketDebuggerURL == "" {
-		return errors.New("missing websocket debugger url")
-	}
-
-	c.setCachedWS(payload.WebSocketDebuggerURL)
-	return nil
+	_, err := c.discover(ctx)
+	return err
 }
 
 // getCachedWS returns the cached websocket URL if still valid.

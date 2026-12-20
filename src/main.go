@@ -21,15 +21,28 @@ func printVersion() {
 }
 
 func main() {
-	// Print ASCII banner.
+	if err := run(); err != nil {
+		Errorf("startup or shutdown failed: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	printVersion()
 
-	cfg := loadConfig()
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	Infof("render limit=%d queue=%d network=%t javascript=%t", cfg.MaxConcurrent, cfg.MaxQueue, cfg.AllowNetwork, cfg.AllowScripts)
+	if cfg.NoSandbox && cfg.ChromeAutoStart {
+		Warnf("Chromium sandbox explicitly disabled")
+	}
 
 	// Resolver: discovers Chrome websocket URL unless explicitly provided.
 	resolver := newChromeResolver(cfg)
 	pool := newSessionPool(cfg.CDPPoolSize)
-	rendererPdf := newPDFRenderer(pool)
+	rendererPdf := newPDFRenderer(pool, cfg)
 	var chrome wsResolver = resolver
 	if cfg.ChromeAutoStart {
 		manager := newManagedChrome(cfg, resolver, pool)
@@ -41,7 +54,11 @@ func main() {
 
 	// Router.
 	mux := http.NewServeMux()
-	mux.HandleFunc(pathPDF, pdfHandler(cfg, chrome, rendererPdf))
+	gate := newRenderGate(cfg)
+	mux.HandleFunc(pathPDF, gate.handler(cfg, chrome, rendererPdf))
+	if cfg.Metrics {
+		mux.HandleFunc("GET /metrics", gate.metrics)
+	}
 	mux.HandleFunc(pathHealthz, healthHandler(chrome))
 
 	// Server with sane defaults. Note: WriteTimeout is set to (request timeout + small buffer),
@@ -56,5 +73,5 @@ func main() {
 	}
 
 	// Start server.
-	runServer(srv, cfg.Addr)
+	return runServer(srv, cfg.Addr)
 }

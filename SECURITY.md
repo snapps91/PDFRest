@@ -10,8 +10,8 @@ Security fixes are provided for the latest released version of PDFRest.
 
 | Version | Supported |
 | ------- | --------- |
-| 1.3.x   | ✅         |
-| < 1.3   | ❌         |
+| 1.4.x   | ✅         |
+| < 1.4   | ❌         |
 
 Users are strongly encouraged to keep PDFRest and the Chromium version included in the container image up to date.
 
@@ -78,6 +78,14 @@ Typical deployments should place PDFRest behind components such as:
 * service-to-service authentication.
 
 Lack of authentication in PDFRest itself is considered part of its documented architecture and is therefore **not considered a security vulnerability**.
+
+## Deployment safeguards
+
+The managed browser uses Chromium sandboxing by default. Select a runtime that supports its sandbox, retain seccomp protection, run as a non-root user and grant only required capabilities. Avoid privileged containers. The `CHROME_NO_SANDBOX` override weakens isolation. Remote browser operators control their own sandbox and network.
+
+Each request gets a disposable Chromium browser context. The pool only retains browser connections. Context separation is useful for cookies and storage. Separate mutually untrusted tenants at the process or container level.
+
+PDFRest allows network resources by default, even when page scripts are disabled. Restrict outbound traffic on the browser host to required destinations and deny access to internal services and metadata. For offline rendering, set `ALLOW_NETWORK=false` to activate CDP filtering, an offline proxy and managed browser DNS restrictions. Protect the debugging port and keep metrics private.
 
 ## Untrusted HTML
 
@@ -172,7 +180,7 @@ Malicious or pathological input may consume significant:
 * network bandwidth;
 * rendering time.
 
-PDFRest provides request timeouts and body-size limits, but infrastructure-level protections are still recommended.
+PDFRest limits active requests, queue size, timeouts, HTTP bodies, CDP messages and decoded PDF size, but infrastructure-level protections are still recommended.
 
 Deployments exposed to untrusted clients should implement appropriate:
 

@@ -1,6 +1,6 @@
 # pdfrest
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue)](VERSION)
 [![CI](https://img.shields.io/github/actions/workflow/status/snapps91/pdfrest/ci.yml?branch=main)](https://github.com/snapps91/pdfrest/actions/workflows/ci.yml)
 
 **HTML in. PDF out.**
@@ -20,7 +20,7 @@ pdfrest is a small, production-ready internal service that turns HTML into PDF t
 Start the official container:
 
 ```bash
-docker run --name pdfrest --rm -p 8080:8080 snapps91/pdfrest:latest
+docker run --name pdfrest --rm -p 127.0.0.1:8080:8080 snapps91/pdfrest:latest
 ```
 
 Send some HTML and save the generated PDF:
@@ -49,7 +49,7 @@ Under the hood, pdfrest provides:
 
 - lazy Chromium startup and automatic idle shutdown;
 - browser leases that protect active and concurrent renders from shutdown;
-- reusable Chrome DevTools Protocol sessions for better throughput;
+- reusable CDP connections and a fresh browser context per document;
 - streamed PDF transfer from Chromium;
 - request timeouts, body-size limits, and graceful shutdown;
 - side-effect-free health checks that do not wake an idle browser;
@@ -154,19 +154,37 @@ Configuration is provided through environment variables.
 | `REQUEST_TIMEOUT` | `30s` | Per-request timeout, including a possible browser startup |
 | `MAX_BODY_BYTES` | `5242880` | Maximum request body size in bytes (5 MiB) |
 | `PDF_WAIT` | `0s` | Optional delay before printing, useful for asynchronously rendered content |
-| `CDP_POOL_SIZE` | `4` | Maximum number of reusable idle CDP sessions |
+| `CDP_POOL_SIZE` | `4` | Maximum idle browser connections, 0 to 256 |
+| `MAX_CONCURRENT_RENDERS` | `4` | Requests admitted at once, including body reads and response writes, 1 to 256 |
+| `MAX_QUEUE_SIZE` | `20` | Waiting requests, 0 to 10000. Zero rejects immediately at capacity |
+| `QUEUE_TIMEOUT` | `5s` | Maximum wait within the request timeout |
+| `MAX_PDF_BYTES` | `33554432` | Maximum decoded PDF size, 1 byte to 512 MiB |
+| `ALLOW_NETWORK` | `true` | Load external images, stylesheets and fonts. Set to `false` for offline rendering |
+| `ALLOW_JAVASCRIPT` | `false` | Allow scripts in submitted pages |
+| `CHROME_NO_SANDBOX` | `false` | Explicitly disable the managed browser sandbox. Unsafe for untrusted input |
+| `ENABLE_METRICS` | `false` | Expose Prometheus metrics on `GET /metrics` for trusted monitoring clients |
 
 For example, keep Chromium alive for 15 minutes after the latest render:
 
 ```bash
-docker run --name pdfrest --rm -p 8080:8080 \
+docker run --name pdfrest --rm -p 127.0.0.1:8080:8080 \
   -e CHROME_IDLE_TIMEOUT=15m \
   snapps91/pdfrest:latest
 ```
 
+### Migration and operational limits
+
+External resources load by default. Templates that fetch resources using JavaScript also require `ALLOW_JAVASCRIPT=true`. For offline rendering, set `ALLOW_NETWORK=false` and embed resources as data URLs. Keep the sandbox enabled and use a runtime that supports Chromium sandboxing. Verify startup by submitting a PDF request, since an idle health check only checks the executable and configuration. Chromium startup fails if sandboxing is unavailable. See [deployment safeguards](SECURITY.md#deployment-safeguards).
+
+Invalid settings fail startup. Keep `PDF_WAIT` below `REQUEST_TIMEOUT`. Request bodies are capped at 128 MiB even when configured higher (higher settings fail startup). Discovery responses and WebSocket handshakes have a 64 KiB read budget. Incoming CDP frames and messages are limited to 8 and 16 MiB respectively. PDF chunks are requested in blocks of up to 256 KiB. The complete PDF is buffered before HTTP success so oversized documents can be rejected cleanly.
+
+Responses include `X-Request-ID`. Body read timeouts return 408, oversized inputs 413, oversized PDFs 422, full or expired queues 503 with `Retry-After`, browser unavailability 503 and rendering timeouts 504. Metrics include active and queued requests, rejections, completions, failures and Go heap usage. Monitor Chromium memory separately at container level.
+
+Run `TEST_CHROME=1 go test -race -cover ./...` with a local Chrome installation to exercise real rendering, network restrictions and isolation.
+
 ### Remote Chromium
 
-To connect to an externally managed browser, disable automatic startup and configure either its HTTP debugging endpoint or WebSocket URL:
+Use a browser-level CDP endpoint with browser context support. Page WebSockets are rejected. To connect to an externally managed browser, disable automatic startup and configure either its HTTP debugging endpoint or WebSocket URL:
 
 ```bash
 CHROME_AUTO_START=false \

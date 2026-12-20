@@ -2,13 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
-## 1.4.0 (In Progress)
-- Exposed the complete current Chrome `Page.printToPDF` feature set: HTML headers and footers, CSS page-size preference, tagged accessible PDFs, and document outlines.
+## 1.4.0
+
+### Upgrade notes
+- External images, stylesheets and fonts remain enabled by default. Set `ALLOW_NETWORK=false` for offline rendering.
+- Page JavaScript is disabled by default. Set `ALLOW_JAVASCRIPT=true` for templates that rely on scripts.
+- Managed Chromium now runs with its sandbox enabled. Verify that the container runtime supports sandboxing before upgrading.
+- Remote Chromium requires a browser-level WebSocket with browser context support. Page-level WebSockets are rejected.
+- Invalid configuration values now fail startup. Keep `PDF_WAIT` below `REQUEST_TIMEOUT`.
+
+### PDF rendering
+- Added HTML headers and footers, CSS page-size preference, tagged accessible PDFs and document outlines.
 - Added standard paper formats (`Letter`, `Legal`, `Tabloid`, `Ledger`, and `A0` through `A6`).
 - Added transparent PDF backgrounds and optional webfont readiness waits.
 - Added `cm`, `mm`, `px`, and `in` units to every paper and margin length.
 - Added early validation for Chrome scale limits, dimensions, margins, booleans, and page ranges.
-- Preserved all existing defaults and query parameters for backward compatibility.
+
+### Security and reliability
+- Isolated each document in a disposable browser context. `CDP_POOL_SIZE` now controls idle browser connections only.
+- Limited concurrent requests to 4 by default, with up to 20 queued for up to 5 seconds. Overload returns HTTP 503 with `Retry-After`.
+- Limited decoded PDFs to 32 MiB by default (`MAX_PDF_BYTES`). Oversized PDFs return HTTP 422.
+- Bounded browser discovery responses, WebSocket handshakes, frames and reassembled messages.
+- Improved cleanup of CDP streams and browser contexts after errors or cancellation. Extended graceful shutdown to accommodate in-flight requests.
+- Removed sensitive browser configuration from startup logs and added `X-Request-ID` for log correlation.
+
+### Operations and testing
+- Updated the build and runtime images to Alpine Linux 3.25.
+- Added optional Prometheus metrics at `GET /metrics` with `ENABLE_METRICS=true`.
+- Added real-browser tests for isolation, resource loading and script controls, plus regression tests for cancellation and resource limits.
+- Added race detection, `govulncheck` and Trivy image scanning to CI. Extended end-to-end tests to support Apple Container alongside Docker.
 
 ## 1.3.0
 - Moved Chromium lifecycle management into the Go service.

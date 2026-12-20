@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	// cdpPollInterval defines the interval for polling reads when no deadline is set.
-	cdpPollInterval = 100 * time.Millisecond
+	maxFrameBytes   = 8 << 20
+	maxMessageBytes = 16 << 20
 )
 
 // cdpClient manages the connection to the Chrome DevTools Protocol.
@@ -108,6 +108,8 @@ func (c *cdpClient) Call(ctx context.Context, sessionID, method string, params a
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+	defer stop()
 	id := atomic.AddInt64(&c.nextID, 1)
 	req := cdpRequest{
 		ID:        id,
@@ -140,7 +142,7 @@ func (c *cdpClient) Call(ctx context.Context, sessionID, method string, params a
 			continue
 		}
 		if resp.Error != nil {
-			return fmt.Errorf("cdp %s error %d: %s", method, resp.Error.Code, resp.Error.Message)
+			return fmt.Errorf("cdp %s error %d", method, resp.Error.Code)
 		}
 		if result != nil && len(resp.Result) > 0 {
 			if err := json.Unmarshal(resp.Result, result); err != nil {
@@ -151,39 +153,15 @@ func (c *cdpClient) Call(ctx context.Context, sessionID, method string, params a
 	}
 }
 
-// read reads the next complete WebSocket message payload from the server.
-//
-// The call respects ctx for cancellation and deadlines. If ctx has a deadline,
-// the underlying connection read deadline is set accordingly; otherwise a short
-// polling deadline (cdpPollInterval) is used so the method can periodically
-// re-check ctx.
-//
-// On a successful read, it returns the message payload bytes. If a read times
-// out and ctx is still active, it retries. Any non-timeout read error, or any
-// context cancellation/deadline error, is returned.
 func (c *cdpClient) read(ctx context.Context) ([]byte, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if deadline, ok := ctx.Deadline(); ok {
-			if err := c.conn.SetReadDeadline(deadline); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := c.conn.SetReadDeadline(time.Now().Add(cdpPollInterval)); err != nil {
-				return nil, err
-			}
-		}
-		data, err := c.readMessage()
-		if err == nil {
-			return data, nil
-		}
-		if isTimeout(err) && ctx.Err() == nil {
-			continue
-		}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	deadline, _ := ctx.Deadline()
+	if err := c.conn.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	return c.readMessage()
 }
 
 // write sends a payload to the CDP server over the WebSocket connection.
@@ -199,7 +177,6 @@ func (c *cdpClient) write(ctx context.Context, payload []byte) error {
 		}
 	}
 	return c.writeTextMessage(payload)
-	// isTimeout checks if the provided error is a timeout error, returning true if it is.
 }
 
 func isTimeout(err error) bool {
@@ -287,6 +264,8 @@ func dialWebSocket(ctx context.Context, wsURL string) (net.Conn, *bufio.Reader, 
 		conn = tlsConn
 	}
 
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	key, err := generateWebSocketKey()
 	if err != nil {
 		_ = conn.Close()
@@ -318,7 +297,8 @@ func dialWebSocket(ctx context.Context, wsURL string) (net.Conn, *bufio.Reader, 
 		return nil, nil, err
 	}
 
-	br := bufio.NewReader(conn)
+	handshake := &io.LimitedReader{R: conn, N: 64 << 10}
+	br := bufio.NewReader(handshake)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		_ = conn.Close()
@@ -346,6 +326,7 @@ func dialWebSocket(ctx context.Context, wsURL string) (net.Conn, *bufio.Reader, 
 		return nil, nil, errors.New("websocket handshake failed: invalid accept key")
 	}
 
+	handshake.N = 1<<63 - 1
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
@@ -397,6 +378,9 @@ func (c *cdpClient) readMessage() ([]byte, error) {
 			return nil, err
 		}
 
+		if opcode <= 2 && len(payload) > maxMessageBytes-len(message) {
+			return nil, errors.New("websocket message too large")
+		}
 		switch opcode {
 		// Continuation frame
 		case 0x0:
@@ -442,18 +426,7 @@ func (c *cdpClient) readMessage() ([]byte, error) {
 	}
 }
 
-// readFrame reads and parses a single WebSocket frame from c.br.
-//
-// It reads the 2-byte base header, extracts FIN, opcode, MASK, and the initial
-// payload length, then reads any extended length bytes (16-bit for 126, 64-bit
-// for 127) as defined by RFC 6455. If the 64-bit length does not fit into an
-// int on the current platform, it returns an error.
-//
-// If the MASK bit is set, it reads the 4-byte masking key, reads the payload,
-// and applies the masking operation in-place.
-//
-// It returns the FIN flag, opcode, unmasked payload bytes, and any I/O or
-// protocol/size error encountered.
+// readFrame validates server frame sizes before allocating payloads.
 func (c *cdpClient) readFrame() (bool, byte, []byte, error) {
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(c.br, header); err != nil {
@@ -465,6 +438,9 @@ func (c *cdpClient) readFrame() (bool, byte, []byte, error) {
 	masked := (header[1] & 0x80) != 0   // MASK bit
 	payloadLen := int(header[1] & 0x7F) // Payload length
 
+	if header[0]&0x70 != 0 || (opcode >= 8 && (!fin || payloadLen > 125)) {
+		return false, 0, nil, errors.New("invalid websocket header")
+	}
 	if masked {
 		return false, 0, nil, errors.New("server websocket frames must not be masked")
 	}
@@ -489,7 +465,7 @@ func (c *cdpClient) readFrame() (bool, byte, []byte, error) {
 		// ext must be at least 8 bytes long to avoid an out-of-bounds panic.
 		length := uint64(ext[0])<<56 | uint64(ext[1])<<48 | uint64(ext[2])<<40 | uint64(ext[3])<<32 |
 			uint64(ext[4])<<24 | uint64(ext[5])<<16 | uint64(ext[6])<<8 | uint64(ext[7])
-		if length > uint64(int(^uint(0)>>1)) {
+		if length > maxFrameBytes {
 			return false, 0, nil, errors.New("websocket frame too large")
 		}
 		payloadLen = int(length)
@@ -592,25 +568,22 @@ func (c *cdpClient) writeFrame(opcode byte, payload []byte, fin bool) error {
 	return err
 }
 
-func isPageWebSocket(wsURL string) bool {
-	return strings.Contains(wsURL, "/devtools/page/")
+func browserEndpoint(wsURL string) bool {
+	u, err := url.Parse(wsURL)
+	return err == nil && (u.Scheme == "ws" || u.Scheme == "wss") && u.Hostname() != "" && !strings.Contains(u.Path, "/devtools/page/")
 }
 
-// openTargetSession creates a new target and attaches to it, returning the session ID and target ID.
-// It first creates a target with a blank URL using Target.createTarget, then attaches to the created
-// target using Target.attachToTarget with flattening enabled. Returns an error if target ID or session ID
-// is missing or if either CDP protocol call fails.
-func openTargetSession(ctx context.Context, client *cdpClient) (string, string, error) {
+func openTargetSession(ctx context.Context, client *cdpClient, contextID string) (string, error) {
 	var created struct {
 		TargetID string `json:"targetId"`
 	}
 	if err := client.Call(ctx, "", "Target.createTarget", map[string]any{
-		"url": "about:blank",
+		"url": "about:blank", "browserContextId": contextID,
 	}, &created); err != nil {
-		return "", "", err
+		return "", err
 	}
 	if created.TargetID == "" {
-		return "", "", errors.New("cdp target id missing")
+		return "", errors.New("cdp target id missing")
 	}
 
 	var attached struct {
@@ -620,25 +593,13 @@ func openTargetSession(ctx context.Context, client *cdpClient) (string, string, 
 		"targetId": created.TargetID,
 		"flatten":  true,
 	}, &attached); err != nil {
-		return "", "", err
+		return "", err
 	}
 	if attached.SessionID == "" {
-		return "", "", errors.New("cdp session id missing")
+		return "", errors.New("cdp session id missing")
 	}
 
-	return attached.SessionID, created.TargetID, nil
-}
-
-// closeTarget closes a target with the given targetID using the Chrome DevTools Protocol.
-// If targetID is empty, it returns nil without making any API call.
-// It returns an error if the Target.closeTarget RPC call fails.
-func closeTarget(ctx context.Context, client *cdpClient, targetID string) error {
-	if targetID == "" {
-		return nil
-	}
-	return client.Call(ctx, "", "Target.closeTarget", map[string]any{
-		"targetId": targetID,
-	}, nil)
+	return attached.SessionID, nil
 }
 
 // waitForBody polls the client at regular intervals to check if the document body

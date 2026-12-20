@@ -46,7 +46,6 @@ chrome:
 	"$(CHROME_BIN)" \
 		--headless \
 		--disable-gpu \
-		--no-sandbox \
 		--remote-debugging-address=$(CHROME_DEBUG_ADDRESS) \
 		--remote-debugging-port=$(CHROME_DEBUG_PORT) \
 		--user-data-dir=$(CHROME_USER_DATA_DIR) \

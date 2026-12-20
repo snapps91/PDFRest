@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -112,17 +113,22 @@ func Debugf(format string, args ...any) {
 	logf("debug", format, args...)
 }
 
+type requestIDKey struct{}
+
 // loggingMiddleware logs method/path/status/duration.
 // It wraps the ResponseWriter to capture the status code.
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		requestID := newRequestID()
+		w.Header().Set("X-Request-ID", requestID)
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, requestID))
 
 		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rw, r)
 
 		if r.URL.Path == pathPDF && r.Method == http.MethodPost {
-			requestID := newRequestID()
+
 			pdfTime := "-"
 			if rw.pdfTimeSet {
 				pdfTime = rw.pdfTime.String()
@@ -131,7 +137,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		Infof("%s %s %d %s", r.Method, r.URL.Path, rw.status, time.Since(start))
+		Infof("%s %q %d %s request_id=%s", r.Method, r.URL.Path, rw.status, time.Since(start), requestID)
 	})
 }
 
@@ -170,3 +176,4 @@ func (rw *responseWriter) WriteHeader(status int) {
 	rw.status = status
 	rw.ResponseWriter.WriteHeader(status)
 }
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }

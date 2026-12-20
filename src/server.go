@@ -17,8 +17,8 @@ import (
 //   - a non-graceful server error from ListenAndServe.
 //
 // It logs the listening address, then attempts a graceful shutdown using
-// srv.Shutdown with a timeout defined by defaultShutdownTimeout.
-func runServer(srv *http.Server, addr string) {
+// srv.Shutdown with an extra grace period after the configured write timeout.
+func runServer(srv *http.Server, addr string) error {
 	serverErr := make(chan error, 1)
 
 	go func() {
@@ -30,6 +30,7 @@ func runServer(srv *http.Server, addr string) {
 
 	// Listen for OS signals.
 	stop := make(chan os.Signal, 1)
+	defer signal.Stop(stop)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 	// Block until signal or server error.
@@ -37,13 +38,11 @@ func runServer(srv *http.Server, addr string) {
 	case sig := <-stop:
 		Infof("shutting down on signal: %s", sig)
 	case err := <-serverErr:
-		Errorf("server error: %v", err)
+		return err
 	}
 
 	// Graceful shutdown.
-	ctx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), srv.WriteTimeout+defaultShutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		Errorf("shutdown error: %v", err)
-	}
+	return srv.Shutdown(ctx)
 }

@@ -81,7 +81,6 @@ func (p *chromeProcess) Start() error {
 	args := []string{
 		"--headless",
 		"--disable-gpu",
-		"--no-sandbox",
 		"--remote-debugging-address=" + address,
 		"--remote-debugging-port=" + port,
 		"--disable-dev-shm-usage",
@@ -91,8 +90,14 @@ func (p *chromeProcess) Start() error {
 		"--no-first-run",
 		"--disable-sync",
 		"--user-data-dir=" + userDataDir,
-		"about:blank",
 	}
+	if p.cfg.NoSandbox {
+		args = append(args, "--no-sandbox")
+	}
+	if !p.cfg.AllowNetwork {
+		args = append(args, "--disable-quic", "--disable-background-mode", "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+	}
+	args = append(args, "about:blank")
 	cmd := exec.Command(binary, args...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

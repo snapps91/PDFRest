@@ -38,9 +38,14 @@ func healthHandler(resolver wsResolver) http.HandlerFunc {
 }
 
 func pdfHandler(cfg config, resolver wsResolver, renderer pdfRenderer) http.HandlerFunc {
+	return newRenderGate(cfg).handler(cfg, resolver, renderer)
+}
+
+func (gate *renderGate) handler(cfg config, resolver wsResolver, renderer pdfRenderer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Only POST is allowed.
 		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
@@ -49,6 +54,17 @@ func pdfHandler(cfg config, resolver wsResolver, renderer pdfRenderer) http.Hand
 		ctx, cancel := context.WithTimeout(r.Context(), cfg.RequestTimeout)
 		defer cancel()
 
+		if !gate.enter(ctx) {
+			gate.rejected.Add(1)
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "renderer busy", http.StatusServiceUnavailable)
+			return
+		}
+		defer func() { <-gate.active }()
+		if deadline, ok := ctx.Deadline(); ok && cfg.RequestTimeout < defaultReadTimeout {
+			_ = http.NewResponseController(w).SetReadDeadline(deadline)
+		}
 		// Enforce maximum body size to protect memory.
 		r.Body = http.MaxBytesReader(w, r.Body, cfg.MaxBodyBytes)
 		defer func() {
@@ -59,7 +75,10 @@ func pdfHandler(cfg config, resolver wsResolver, renderer pdfRenderer) http.Hand
 
 		body, err := readRequestBody(r.Body)
 		if err != nil {
-			// Preserve original behavior: map specific read errors to an HTTP status.
+			if isTimeout(err) {
+				http.Error(w, "request timeout", http.StatusRequestTimeout)
+				return
+			}
 			http.Error(w, "invalid request body", mapBodyReadErrorToStatus(err))
 			return
 		}
@@ -79,8 +98,8 @@ func pdfHandler(cfg config, resolver wsResolver, renderer pdfRenderer) http.Hand
 		// the whole render so the idle reaper cannot stop it mid-request.
 		wsURL, releaseChrome, err := acquireChrome(ctx, resolver)
 		if err != nil {
-			Errorf("chrome ws error: %v", err)
-			http.Error(w, "chrome unavailable", http.StatusServiceUnavailable)
+			gate.failed.Add(1)
+			renderError(w, ctx, err, http.StatusServiceUnavailable)
 			return
 		}
 		defer releaseChrome()
@@ -92,8 +111,8 @@ func pdfHandler(cfg config, resolver wsResolver, renderer pdfRenderer) http.Hand
 			rw.pdfTimeSet = true
 		}
 		if err != nil {
-			Errorf("render error: %v", err)
-			http.Error(w, "render failed", http.StatusInternalServerError)
+			gate.failed.Add(1)
+			renderError(w, ctx, err, http.StatusInternalServerError)
 			return
 		}
 
@@ -107,7 +126,12 @@ func pdfHandler(cfg config, resolver wsResolver, renderer pdfRenderer) http.Hand
 		w.Header().Set("Cache-Control", "no-store")
 
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(pdf)
+		if _, err := w.Write(pdf); err != nil {
+			gate.failed.Add(1)
+			Warnf("request_id=%v response write failed", ctx.Value(requestIDKey{}))
+			return
+		}
+		gate.completed.Add(1)
 	}
 }
 
