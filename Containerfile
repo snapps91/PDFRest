@@ -11,8 +11,11 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.25
 
-RUN addgroup -S app && adduser -S app -G app \
-    && apk add --no-cache chromium tini ca-certificates ttf-freefont
+# CVE-2026-124747 affects all three BusyBox packages in the base image.
+RUN apk add --no-cache \
+        'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12' \
+        chromium tini ca-certificates ttf-freefont \
+    && addgroup -S app && adduser -S app -G app
 
 COPY --from=build /out/pdfrest /usr/local/bin/pdfrest
 COPY VERSION /VERSION

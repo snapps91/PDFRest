@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - Added early validation for Chrome scale limits, dimensions, margins, booleans, and page ranges.
 
 ### Security and reliability
+- Required BusyBox, `busybox-binsh` and `ssl_client` version `1.38.0-r12` or later in the runtime image to address CVE-2026-124747.
 - Isolated each document in a disposable browser context. `CDP_POOL_SIZE` now controls idle browser connections only.
 - Limited concurrent requests to 4 by default, with up to 20 queued for up to 5 seconds. Overload returns HTTP 503 with `Retry-After`.
 - Limited decoded PDFs to 32 MiB by default (`MAX_PDF_BYTES`). Oversized PDFs return HTTP 422.
