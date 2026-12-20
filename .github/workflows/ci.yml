@@ -65,7 +65,19 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - name: Prepare Docker seccomp profile for the Chromium sandbox
+        run: |
+          # Moby seccomp v0.3.0, pinned to the reviewed upstream profile.
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            https://raw.githubusercontent.com/moby/profiles/4b8214fc4971e06172938a1f1554ccff6647ee80/seccomp/default.json \
+            -o moby-default.json
+          echo '6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6  moby-default.json' | sha256sum -c -
+          jq '.syscalls += [{"names":["clone","setns","unshare"],"action":"SCMP_ACT_ALLOW"}]' \
+            moby-default.json > chromium-seccomp.json
       - name: Build and test the complete application
+        env:
+          DOCKER_SECCOMP_PROFILE: ${{ runner.temp }}/chromium-seccomp.json
         run: bash scripts/integration_test.sh
       - name: Scan tested image for fixable high and critical vulnerabilities
         uses: aquasecurity/trivy-action@v0.36.0

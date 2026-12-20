@@ -14,7 +14,7 @@ cleanup() {
   trap - EXIT
 
   if [ "$started" = true ] && [ "$status" -ne 0 ]; then
-    "$RUNTIME" logs "$CONTAINER_NAME" 2>/dev/null || true
+    "$RUNTIME" logs "$CONTAINER_NAME" >&2 || true
   fi
 
   if [ "$started" = true ]; then
@@ -26,7 +26,12 @@ cleanup() {
 trap cleanup EXIT
 
 "$RUNTIME" build --file Containerfile --tag "$IMAGE" .
+set --
+if [ "$RUNTIME" = docker ] && [ -n "${DOCKER_SECCOMP_PROFILE:-}" ]; then
+  set -- --security-opt "seccomp=$DOCKER_SECCOMP_PROFILE"
+fi
 "$RUNTIME" run \
+  "$@" \
   --detach \
   --name "$CONTAINER_NAME" \
   --env ENABLE_METRICS=true \
@@ -51,6 +56,21 @@ done
 if [ "$healthy" != "true" ] || [ "$(<"$TMP_DIR/health.txt")" != "ok" ]; then
   echo "Application did not become healthy" >&2
   exit 1
+fi
+
+# The idle health check only checks for an executable. Exercise the sandbox
+# as the image user and keep Chromium's stderr visible if startup fails.
+if [ "$RUNTIME" = docker ]; then
+  if ! docker exec "$CONTAINER_NAME" sh -ec '
+    profile=$(mktemp -d)
+    trap '\''rm -rf "$profile"'\'' EXIT
+    timeout 30 "$CHROME_BIN" --headless --disable-gpu --disable-dev-shm-usage \
+      --no-first-run --user-data-dir="$profile" --dump-dom about:blank
+  ' >"$TMP_DIR/browser.html" 2>"$TMP_DIR/browser.log" || ! grep -qi '<html' "$TMP_DIR/browser.html"; then
+    echo "Chromium failed to render about:blank inside Docker" >&2
+    cat "$TMP_DIR/browser.log" >&2
+    exit 1
+  fi
 fi
 
 status_code="$(curl \
