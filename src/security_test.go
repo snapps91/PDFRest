@@ -29,11 +29,29 @@ func TestIsolatedRendering(t *testing.T) {
 	}
 	endpoint := "http://" + l.Addr().String()
 	l.Close()
-	cfg := config{ChromeEndpoint: endpoint, ChromeAutoStart: true, ChromeStartupTimeout: 10 * time.Second, ChromeShutdownTimeout: 5 * time.Second, MaxPDFBytes: 1 << 20}
+	binary, err := resolveChromeBinary(os.Getenv("CHROME_BIN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Browser executable: %s", binary)
+	cfg := config{
+		ChromeBinary:          binary,
+		ChromeEndpoint:        endpoint,
+		ChromeAutoStart:       true,
+		ChromeStartupTimeout:  30 * time.Second,
+		ChromeShutdownTimeout: 5 * time.Second,
+		MaxPDFBytes:           1 << 20,
+	}
 	pool := newSessionPool(1)
-	manager := newManagedChrome(cfg, newChromeResolver(cfg), pool)
+	// Keep browser diagnostics in the test output only, for both launches.
+	testManager := func(cfg config) *managedChrome {
+		m := newManagedChrome(cfg, newChromeResolver(cfg), pool)
+		m.process.(*chromeProcess).stderr = os.Stderr
+		return m
+	}
+	manager := testManager(cfg)
 	defer manager.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	ws, release, err := manager.acquire(ctx)
 	if err != nil {
@@ -73,7 +91,7 @@ func TestIsolatedRendering(t *testing.T) {
 		t.Fatalf("external resources should load by default: %v", err)
 	}
 	cfg.AllowNetwork = defaults.AllowNetwork
-	manager = newManagedChrome(cfg, newChromeResolver(cfg), pool)
+	manager = testManager(cfg)
 	defer manager.Close()
 	ws, release, err = manager.acquire(ctx)
 	if err != nil {

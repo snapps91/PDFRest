@@ -28,7 +28,8 @@ type chromeProcessController interface {
 
 // chromeProcess owns the Chromium child process started by the service.
 type chromeProcess struct {
-	cfg config
+	cfg    config
+	stderr *os.File
 
 	mu            sync.Mutex
 	cmd           *exec.Cmd
@@ -100,7 +101,9 @@ func (p *chromeProcess) Start() error {
 	args = append(args, "about:blank")
 	cmd := exec.Command(binary, args...)
 	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	if p.stderr != nil {
+		cmd.Stderr = p.stderr
+	}
 	// Isolate Chromium and all of its helpers in their own process group so a
 	// forced shutdown cannot leave renderer processes behind.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
