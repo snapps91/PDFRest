@@ -37,6 +37,10 @@ lint:
 test:
 	go test -v ./src
 
+.PHONY: benchmark
+benchmark:
+	go run scripts/benchmark/main.go
+
 .PHONY: chrome
 chrome:
 	@if [ ! -x "$(CHROME_BIN)" ] && ! command -v "$(CHROME_BIN)" >/dev/null 2>&1; then \
