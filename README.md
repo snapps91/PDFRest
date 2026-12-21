@@ -220,6 +220,24 @@ make build
 make test
 ```
 
+## Measure PDF throughput
+
+Start PDFRest and run `./scripts/benchmark.sh` with Go 1.25 or later. The default target is `http://127.0.0.1:8080/api/v1/pdf`. Use a representative template and the same PDF options as your application for capacity planning.
+
+```bash
+HTML_FILE=report.html ENDPOINT='/api/v1/pdf?paper_format=A4&wait_for_fonts=true' \
+  LEVELS=1,2,4,8,12,16,20,24,28,32 DURATION_SECONDS=30 CONFIRM_SECONDS=60 \
+  MAX_P95_MS=2000 MAX_ERROR_PCT=0 ./scripts/benchmark.sh
+```
+
+Each client sends another request after completing the previous one. The benchmark reuses HTTP connections, backs off for 100 ms on errors and discards response bodies after reading them. It checks HTTP 200, the PDF content type and the `%PDF-` signature.
+
+- Each level starts with a warm-up (`WARMUP_SECONDS=2`). Throughput counts PDFs completed during the measurement window (`DURATION_SECONDS=10`). Latency and error checks also include outstanding requests that finish after the window.
+- The first level with no completed PDFs, any errors or p95 above 2 seconds stops the default ramp. Adjust `MAX_ERROR_PCT` and `MAX_P95_MS` to match your service objectives. `CURL_TIMEOUT` defaults to 60 seconds per request.
+- The fastest passing level is tested again for `CONFIRM_SECONDS=20`. If it fails, the next fastest passing level is tried. The reported capacity is the lower throughput of the two passing runs. Results apply to the tested levels, template, hardware and network. For production estimates, use a separate load generator.
+
+Use `CONCURRENCY=4 ./scripts/benchmark.sh` to measure a single concurrency level. If both variables are set, `LEVELS` takes precedence over `CONCURRENCY`.
+
 ## License
 
 [MIT](LICENSE)
